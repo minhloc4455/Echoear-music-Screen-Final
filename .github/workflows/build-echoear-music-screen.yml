@@ -1,0 +1,700 @@
+name: Build EchoEar Music Screen (official v2.6.0)
+
+on:
+  workflow_dispatch:
+    inputs:
+      music_server:
+        description: "Dia chi may chu nhac (IP dien thoai)"
+        default: "http://192.168.2.52:8000"
+        required: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:release-v6.1
+    steps:
+      - name: Get official source (v2.6.0)
+        shell: bash
+        run: |
+          git init -q src && cd src
+          git fetch -q --depth 1 https://github.com/78/xiaozhi-esp32 4de00aed740595a8713b01f8332b9b2cf30685bc
+          git checkout -q FETCH_HEAD
+
+      - name: Generate Vietnamese fonts (LVGL)
+        shell: bash
+        working-directory: src
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq curl ca-certificates fonts-dejavu-core
+          curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
+          apt-get install -y -qq nodejs
+          npm install -g lv_font_conv
+          OUT=main/display/lvgl_display/music_fonts.inc
+          : > "$OUT"
+          RANGES="-r 0x20-0x7E -r 0xA0-0x17F -r 0x1A0-0x1A1 -r 0x1AF-0x1B0 -r 0x1EA0-0x1EF9 -r 0x2013-0x2014 -r 0x2018-0x201D"
+          gen() {
+            name=$1; ttf=$2; size=$3
+            lv_font_conv --font "$ttf" $RANGES --size "$size" --bpp 4 --no-compress --no-kerning \
+              --format lvgl --lv-include lvgl.h --lv-font-name "music_font_$name" -o "/tmp/$name.c"
+            sed -i '/#include "lvgl.h"/d;/#include "lvgl\/lvgl.h"/d' "/tmp/$name.c"
+            { echo "namespace mf_$name {"; cat "/tmp/$name.c"; echo "}  // namespace mf_$name"; } >> "$OUT"
+          }
+          gen title  /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf 22
+          gen artist /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf 18
+          gen time   /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf 16
+          ls -l "$OUT"
+
+      - name: Add music player and spectrum screen
+        shell: bash
+        working-directory: src
+        env:
+          MUSIC_SERVER: ${{ inputs.music_server }}
+        run: |
+          python3 - <<'PYEOF'
+          import os, pathlib
+
+          def sub(text, old, new):
+              assert text.count(old) == 1, "patch failed: " + old[:60]
+              return text.replace(old, new)
+
+          SERVER = os.environ.get("MUSIC_SERVER", "http://192.168.2.52:8000").rstrip("/")
+          main = pathlib.Path("main")
+
+          # ---- application.h: public helpers ----
+          h = main / "application.h"
+          s = h.read_text(encoding="utf-8")
+          s = sub(s, "    AudioService& GetAudioService() { return audio_service_; }\n",
+          """    AudioService& GetAudioService() { return audio_service_; }
+
+              // Music playback (Ogg/Opus over HTTP) through the notification player
+              void StartMusicUrl(std::string audio_url, std::string title, std::string artist, int duration);
+              void StopMusic();
+              void CloseAudioChannelForMusic();
+              bool IsMusicBusy() const { return notify_player_.IsBusy(); }
+          """)
+          h.write_text(s, encoding="utf-8")
+
+          # ---- application.cc: implementations ----
+          c = main / "application.cc"
+          s = c.read_text(encoding="utf-8")
+          s += """
+
+          void Application::StartMusicUrl(std::string audio_url, std::string title, std::string artist, int duration) {
+              Schedule([this, url = std::move(audio_url), title = std::move(title), artist = std::move(artist), duration]() mutable {
+                  StartNotification(std::move(url), std::vector<NotifySubtitle>());
+                  if (GetDeviceState() == kDeviceStateNotifying) {
+                      Board::GetInstance().GetDisplay()->ShowMusicScreen(title.c_str(), artist.c_str(), duration);
+                  }
+              });
+          }
+
+          void Application::StopMusic() {
+              Schedule([this]() {
+                  if (GetDeviceState() == kDeviceStateNotifying) {
+                      StopNotification();
+                  }
+              });
+          }
+
+          void Application::CloseAudioChannelForMusic() {
+              Schedule([this]() {
+                  if (protocol_ && protocol_->IsAudioChannelOpened()) {
+                      protocol_->CloseAudioChannel();
+                  }
+              });
+          }
+          """
+          c.write_text(s, encoding="utf-8")
+
+          # ---- mcp_server.cc: music tools ----
+          m = main / "mcp_server.cc"
+          s = m.read_text(encoding="utf-8")
+          s = sub(s, "#include <esp_pthread.h>\n",
+                  "#include <esp_pthread.h>\n#include <cJSON.h>\n#include <freertos/FreeRTOS.h>\n"
+                  "#include <freertos/task.h>\n#include <memory>\n")
+
+          helpers = r'''
+          namespace {
+          // Server address is FIXED at build time (NVS / set_server no longer used).
+          constexpr const char* kMusicDefaultServer = "__MUSIC_SERVER__";
+
+          std::string MusicServerBase() {
+              std::string base = kMusicDefaultServer;
+              while (!base.empty() && base.back() == '/') {
+                  base.pop_back();
+              }
+              return base;
+          }
+
+          std::string MusicUrlEncode(const std::string& input) {
+              static const char* kHex = "0123456789ABCDEF";
+              std::string out;
+              for (unsigned char ch : input) {
+                  if (std::isalnum(ch) || ch == '-' || ch == '_' || ch == '.' || ch == '~') {
+                      out += static_cast<char>(ch);
+                  } else {
+                      out += '%';
+                      out += kHex[ch >> 4];
+                      out += kHex[ch & 15];
+                  }
+              }
+              return out;
+          }
+
+          void MusicTask(void* arg) {
+              std::unique_ptr<std::string> song(static_cast<std::string*>(arg));
+              auto& app = Application::GetInstance();
+              std::string url;
+              std::string title;
+              std::string artist;
+              int duration = 0;
+
+              {
+                  auto http = Board::GetInstance().GetNetwork()->CreateHttp(3);
+                  http->SetTimeout(30000);
+                  std::string search_url = MusicServerBase() + "/search?q=" + MusicUrlEncode(*song);
+                  auto opened = http->Open("GET", search_url);
+                  if (opened) {
+                      auto status = http->GetStatusCode();
+                      if (status && *status == 200) {
+                          std::string body = http->ReadAll();
+                          cJSON* root = cJSON_Parse(body.c_str());
+                          if (root != nullptr) {
+                              auto json_url = cJSON_GetObjectItem(root, "url");
+                              auto json_title = cJSON_GetObjectItem(root, "title");
+                              auto json_title_a = cJSON_GetObjectItem(root, "title_ascii");
+                              auto json_artist = cJSON_GetObjectItem(root, "artist");
+                              auto json_artist_a = cJSON_GetObjectItem(root, "artist_ascii");
+                              auto json_dur = cJSON_GetObjectItem(root, "duration");
+                              if (cJSON_IsString(json_url)) {
+                                  url = json_url->valuestring;
+                              }
+                              if (cJSON_IsString(json_title)) {
+                                  title = json_title->valuestring;
+                              } else if (cJSON_IsString(json_title_a)) {
+                                  title = json_title_a->valuestring;
+                              }
+                              if (cJSON_IsString(json_artist)) {
+                                  artist = json_artist->valuestring;
+                              } else if (cJSON_IsString(json_artist_a)) {
+                                  artist = json_artist_a->valuestring;
+                              }
+                              if (cJSON_IsNumber(json_dur)) {
+                                  duration = static_cast<int>(json_dur->valuedouble);
+                              }
+                              cJSON_Delete(root);
+                          }
+                      } else {
+                          ESP_LOGE(TAG, "Music search failed, status=%d", status ? *status : -1);
+                      }
+                      http->Close();
+                  } else {
+                      ESP_LOGE(TAG, "Music server unreachable: %s", search_url.c_str());
+                  }
+              }
+
+              if (url.empty()) {
+                  app.Schedule([]() {
+                      Application::GetInstance().Alert("Nhac", "Khong tim duoc bai hat", "sad");
+                  });
+                  vTaskDelete(nullptr);
+                  return;
+              }
+
+              // Wait for the assistant to finish speaking, then leave the conversation and start music.
+              bool saw_speaking = false;
+              bool stop_requested = false;
+              for (int i = 0; i < 300; ++i) {
+                  auto state = app.GetDeviceState();
+                  if (state == kDeviceStateSpeaking) {
+                      saw_speaking = true;
+                  } else if (state == kDeviceStateNotifying) {
+                      if (!stop_requested) {
+                          app.StopMusic();
+                          stop_requested = true;
+                      }
+                  } else if (state == kDeviceStateIdle) {
+                      if (!app.IsMusicBusy()) {
+                          break;
+                      }
+                  } else if (state == kDeviceStateListening && (saw_speaking || i >= 30)) {
+                      app.CloseAudioChannelForMusic();
+                  }
+                  vTaskDelay(pdMS_TO_TICKS(200));
+              }
+              app.StartMusicUrl(url, title, artist, duration);
+              vTaskDelete(nullptr);
+          }
+          }  // namespace
+
+          '''.replace("__MUSIC_SERVER__", SERVER)
+          s = sub(s, "void McpServer::AddCommonTools() {", helpers + "void McpServer::AddCommonTools() {")
+
+          # NOTE: self.music.set_server tool intentionally removed.
+          tools = r'''
+              AddTool("self.music.play_song",
+                      "Play a song or music from the internet on the speaker. Use it when the user asks to "
+                      "play, open or listen to a song, a singer or music. Pass the song name and singer "
+                      "as the user said it. After calling, reply with one very short sentence only.",
+                      PropertyList({Property("song_name", kPropertyTypeString)}),
+                      [](const PropertyList& properties) -> ReturnValue {
+                          auto* arg = new std::string(properties["song_name"].value<std::string>());
+                          if (xTaskCreate(MusicTask, "music_search", 8192, arg, 3, nullptr) != pdPASS) {
+                              delete arg;
+                              return false;
+                          }
+                          return true;
+                      });
+
+              AddTool("self.music.stop", "Stop the music that is playing now.", PropertyList(),
+                      [](const PropertyList& properties) -> ReturnValue {
+                          Application::GetInstance().StopMusic();
+                          return true;
+                      });
+
+          '''
+          s = sub(s, "    // Restore the original tools list to the end of the tools list\n",
+                  tools + "    // Restore the original tools list to the end of the tools list\n")
+          m.write_text(s, encoding="utf-8")
+
+          # ===================== Spectrum + music screen =====================
+
+          # ---- StopNotification: hide the music screen ----
+          c = main / "application.cc"
+          s = c.read_text(encoding="utf-8")
+          s = sub(s, '    board.GetDisplay()->SetChatMessage("assistant", "");\n    board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);\n    if (GetDeviceState() == kDeviceStateNotifying) {',
+                  '    board.GetDisplay()->SetChatMessage("assistant", "");\n    board.GetDisplay()->HideMusicScreen();\n    board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);\n    if (GetDeviceState() == kDeviceStateNotifying) {')
+          c.write_text(s, encoding="utf-8")
+
+          # ---- spectrum analyser (header only) ----
+          (main / "audio" / "music_spectrum.h").write_text(r"""#pragma once
+          // Small FFT based spectrum analyser used by the music screen.
+          #include <atomic>
+          #include <cmath>
+          #include <cstddef>
+          #include <cstdint>
+
+          namespace music_spectrum {
+
+          constexpr int kBands = 20;
+          constexpr int kFft = 512;
+
+          struct Shared {
+              std::atomic<bool> active{false};
+              std::atomic<uint8_t> level[kBands];
+          };
+
+          inline Shared& shared() {
+              static Shared s;
+              return s;
+          }
+
+          inline void Reset() {
+              for (int i = 0; i < kBands; ++i) {
+                  shared().level[i].store(0, std::memory_order_relaxed);
+              }
+          }
+
+          inline void Feed(const int16_t* pcm, size_t count, int sample_rate) {
+              Shared& sh = shared();
+              if (!sh.active.load(std::memory_order_relaxed) || pcm == nullptr || count == 0 || sample_rate <= 0) {
+                  return;
+              }
+              static float re[kFft];
+              static float im[kFft];
+              static float window[kFft];
+              static float cos_t[kFft / 2];
+              static float sin_t[kFft / 2];
+              static float smooth[kBands];
+              static bool inited = false;
+              if (!inited) {
+                  const float kPi = 3.14159265358979f;
+                  for (int i = 0; i < kFft; ++i) {
+                      window[i] = 0.5f - 0.5f * cosf(2.0f * kPi * i / (kFft - 1));
+                  }
+                  for (int i = 0; i < kFft / 2; ++i) {
+                      cos_t[i] = cosf(2.0f * kPi * i / kFft);
+                      sin_t[i] = -sinf(2.0f * kPi * i / kFft);
+                  }
+                  inited = true;
+              }
+
+              size_t start = count > static_cast<size_t>(kFft) ? count - kFft : 0;
+              size_t n = count - start;
+              for (int i = 0; i < kFft; ++i) {
+                  float x = (static_cast<size_t>(i) < n) ? static_cast<float>(pcm[start + i]) : 0.0f;
+                  re[i] = x * window[i] / 32768.0f;
+                  im[i] = 0.0f;
+              }
+
+              for (int i = 1, j = 0; i < kFft; ++i) {
+                  int bit = kFft >> 1;
+                  for (; j & bit; bit >>= 1) {
+                      j ^= bit;
+                  }
+                  j ^= bit;
+                  if (i < j) {
+                      float t = re[i]; re[i] = re[j]; re[j] = t;
+                      t = im[i]; im[i] = im[j]; im[j] = t;
+                  }
+              }
+              for (int len = 2; len <= kFft; len <<= 1) {
+                  int half = len >> 1;
+                  int step = kFft / len;
+                  for (int i = 0; i < kFft; i += len) {
+                      for (int k = 0; k < half; ++k) {
+                          float wr = cos_t[k * step];
+                          float wi = sin_t[k * step];
+                          int a = i + k;
+                          int b = a + half;
+                          float tr = re[b] * wr - im[b] * wi;
+                          float ti = re[b] * wi + im[b] * wr;
+                          re[b] = re[a] - tr;
+                          im[b] = im[a] - ti;
+                          re[a] += tr;
+                          im[a] += ti;
+                      }
+                  }
+              }
+
+              const float bin_hz = static_cast<float>(sample_rate) / kFft;
+              const float f_lo = 80.0f;
+              float f_hi = 10000.0f;
+              if (f_hi > sample_rate * 0.45f) {
+                  f_hi = sample_rate * 0.45f;
+              }
+              for (int b = 0; b < kBands; ++b) {
+                  float f0 = f_lo * powf(f_hi / f_lo, static_cast<float>(b) / kBands);
+                  float f1 = f_lo * powf(f_hi / f_lo, static_cast<float>(b + 1) / kBands);
+                  int k0 = static_cast<int>(f0 / bin_hz);
+                  int k1 = static_cast<int>(f1 / bin_hz);
+                  if (k0 < 1) k0 = 1;
+                  if (k1 <= k0) k1 = k0 + 1;
+                  if (k1 > kFft / 2) k1 = kFft / 2;
+                  float peak = 0.0f;
+                  for (int k = k0; k < k1; ++k) {
+                      float mag = sqrtf(re[k] * re[k] + im[k] * im[k]);
+                      if (mag > peak) peak = mag;
+                  }
+                  float amp = peak / (kFft / 4.0f);
+                  float db = 20.0f * log10f(amp + 1e-6f) + b * 0.7f;
+                  float v = (db + 65.0f) / 45.0f * 100.0f;
+                  if (v < 0.0f) v = 0.0f;
+                  if (v > 100.0f) v = 100.0f;
+                  if (v > smooth[b]) {
+                      smooth[b] = smooth[b] * 0.3f + v * 0.7f;
+                  } else {
+                      smooth[b] = smooth[b] - 12.0f;
+                      if (smooth[b] < v) smooth[b] = v;
+                      if (smooth[b] < 0.0f) smooth[b] = 0.0f;
+                  }
+                  sh.level[b].store(static_cast<uint8_t>(smooth[b]), std::memory_order_relaxed);
+              }
+          }
+
+          }  // namespace music_spectrum
+          """, encoding="utf-8")
+
+          # ---- audio_service.cc: feed the analyser ----
+          a = main / "audio" / "audio_service.cc"
+          s = a.read_text(encoding="utf-8")
+          s = sub(s, "        codec_->OutputData(task.pcm);\n",
+                  "        if (task.playback_id != 0) {\n"
+                  "            music_spectrum::Feed(task.pcm.data(), task.pcm.size(), codec_->output_sample_rate());\n"
+                  "        }\n"
+                  "        codec_->OutputData(task.pcm);\n")
+          first_inc = s.index("#include")
+          s = s[:first_inc] + '#include "music_spectrum.h"\n' + s[first_inc:]
+          a.write_text(s, encoding="utf-8")
+
+          # ---- display.h: no-op hooks ----
+          d = main / "display" / "display.h"
+          s = d.read_text(encoding="utf-8")
+          s = sub(s, "    virtual void SetupUI() { setup_ui_called_ = true; }\n",
+                  "    virtual void SetupUI() { setup_ui_called_ = true; }\n"
+                  "    virtual void ShowMusicScreen(const char* title, const char* artist, int duration_sec) {}\n"
+                  "    virtual void HideMusicScreen() {}\n")
+          d.write_text(s, encoding="utf-8")
+
+          # ---- lvgl_display.h (declarations only; UI state lives in lvgl_display.cc) ----
+          lh = main / "display" / "lvgl_display" / "lvgl_display.h"
+          s = lh.read_text(encoding="utf-8")
+          s = sub(s, "    virtual bool SupportsGuiOperations() const override { return true; }\n",
+                  "    virtual bool SupportsGuiOperations() const override { return true; }\n"
+                  "    virtual void ShowMusicScreen(const char* title, const char* artist, int duration_sec) override;\n"
+                  "    virtual void HideMusicScreen() override;\n")
+          lh.write_text(s, encoding="utf-8")
+
+          # ---- lvgl_display.cc: music screen UI ----
+          lc = main / "display" / "lvgl_display" / "lvgl_display.cc"
+          s = lc.read_text(encoding="utf-8")
+          first_inc = s.index("#include")
+          s = s[:first_inc] + '#include "../../audio/music_spectrum.h"\n' + s[first_inc:]
+          s += r"""
+
+          // Vietnamese capable fonts generated by the workflow (DejaVu Sans, LVGL format)
+          #include "music_fonts.inc"
+
+          namespace {
+
+          constexpr int kSeg = 14;  // LED cells per spectrum column
+
+          struct MusicUi {
+              lv_obj_t* screen = nullptr;
+              lv_obj_t* spectrum = nullptr;
+              lv_obj_t* title = nullptr;
+              lv_obj_t* artist = nullptr;
+              lv_obj_t* track = nullptr;
+              lv_obj_t* fill = nullptr;
+              lv_obj_t* time_lbl = nullptr;
+              lv_timer_t* timer = nullptr;
+              int track_w = 0;
+              int duration = 0;
+              int last_sec = -1;
+              uint32_t start_tick = 0;
+              int lit[music_spectrum::kBands] = {};
+              float peak[music_spectrum::kBands] = {};
+              int hold[music_spectrum::kBands] = {};
+          };
+          MusicUi g_mu;
+
+          // 0 = bottom (blue) ... kSeg-1 = top (red)
+          lv_color_t SegColor(int j) {
+              static const uint32_t stops[] = {0x2979FF, 0x00E5FF, 0x00E676, 0xFFEB3B, 0xFF9100, 0xFF1744};
+              float pos = static_cast<float>(j) / (kSeg - 1) * 5.0f;
+              int i0 = static_cast<int>(pos);
+              if (i0 > 4) i0 = 4;
+              float t = pos - i0;
+              uint32_t ca = stops[i0];
+              uint32_t cb = stops[i0 + 1];
+              auto mix = [&](int sh) {
+                  int x = (ca >> sh) & 0xFF;
+                  int y = (cb >> sh) & 0xFF;
+                  return static_cast<int>(x + (y - x) * t);
+              };
+              return lv_color_make(mix(16), mix(8), mix(0));
+          }
+
+          void SpectrumDraw(lv_event_t* e) {
+              lv_layer_t* layer = lv_event_get_layer(e);
+              lv_obj_t* obj = lv_event_get_target_obj(e);
+              lv_area_t box;
+              lv_obj_get_coords(obj, &box);
+              const int n = music_spectrum::kBands;
+              const int w = lv_area_get_width(&box);
+              const int h = lv_area_get_height(&box);
+              const int slot = w / n;
+              const int cell = h / kSeg;
+              if (slot < 3 || cell < 3) {
+                  return;
+              }
+              const int bar_w = slot - 2;
+              const int seg_h = cell - 2;
+              const int x0 = box.x1 + (w - slot * n) / 2 + 1;
+
+              lv_draw_rect_dsc_t dsc;
+              lv_draw_rect_dsc_init(&dsc);
+              dsc.bg_opa = LV_OPA_COVER;
+              for (int i = 0; i < n; ++i) {
+                  const int x1 = x0 + i * slot;
+                  const int x2 = x1 + bar_w - 1;
+                  dsc.radius = 1;
+                  for (int j = 0; j < g_mu.lit[i]; ++j) {
+                      const int y2 = box.y2 - j * cell;
+                      lv_area_t a = {x1, y2 - seg_h + 1, x2, y2};
+                      dsc.bg_color = SegColor(j);
+                      lv_draw_rect(layer, &dsc, &a);
+                  }
+                  if (g_mu.peak[i] > 0.5f) {
+                      int c = static_cast<int>(g_mu.peak[i]);
+                      if (c >= kSeg) c = kSeg - 1;
+                      if (c >= g_mu.lit[i]) {
+                          const int y2 = box.y2 - c * cell;
+                          lv_area_t a = {x1, y2 - bar_w + 1, x2, y2};
+                          dsc.radius = LV_RADIUS_CIRCLE;
+                          dsc.bg_color = lv_color_hex(0xFFEB3B);
+                          lv_draw_rect(layer, &dsc, &a);
+                      }
+                  }
+              }
+          }
+
+          void MusicTick(lv_timer_t*) {
+              MusicUi& u = g_mu;
+              for (int i = 0; i < music_spectrum::kBands; ++i) {
+                  int level = music_spectrum::shared().level[i].load(std::memory_order_relaxed);
+                  int lit = (level * kSeg + 50) / 100;
+                  if (lit > kSeg) lit = kSeg;
+                  u.lit[i] = lit;
+                  if (lit >= u.peak[i]) {
+                      u.peak[i] = static_cast<float>(lit);
+                      u.hold[i] = 12;
+                  } else if (u.hold[i] > 0) {
+                      u.hold[i]--;
+                  } else {
+                      u.peak[i] -= 0.3f;
+                      if (u.peak[i] < lit) u.peak[i] = static_cast<float>(lit);
+                  }
+              }
+              if (u.spectrum != nullptr) {
+                  lv_obj_invalidate(u.spectrum);
+              }
+
+              int el = static_cast<int>(lv_tick_elaps(u.start_tick) / 1000);
+              if (el != u.last_sec && u.time_lbl != nullptr) {
+                  u.last_sec = el;
+                  if (u.duration > 0) {
+                      if (el > u.duration) el = u.duration;
+                      lv_label_set_text_fmt(u.time_lbl, "%d:%02d / %d:%02d", el / 60, el % 60,
+                                            u.duration / 60, u.duration % 60);
+                      lv_obj_set_width(u.fill, u.track_w * el / u.duration);
+                  } else {
+                      lv_label_set_text_fmt(u.time_lbl, "TRỰC TIẾP  %d:%02d", el / 60, el % 60);
+                  }
+              }
+          }
+
+          lv_obj_t* MakeLabel(lv_obj_t* parent, const lv_font_t* font, uint32_t color) {
+              lv_obj_t* l = lv_label_create(parent);
+              lv_obj_set_width(l, LV_PCT(100));
+              lv_label_set_long_mode(l, LV_LABEL_LONG_SCROLL_CIRCULAR);
+              lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
+              lv_obj_set_style_text_color(l, lv_color_hex(color), 0);
+              lv_obj_set_style_text_font(l, font, 0);
+              return l;
+          }
+
+          }  // namespace
+
+          void LvglDisplay::ShowMusicScreen(const char* title, const char* artist, int duration_sec) {
+              DisplayLockGuard lock(this);
+              if (current_theme_ == nullptr) {
+                  return;
+              }
+              MusicUi& u = g_mu;
+
+              if (u.screen == nullptr) {
+                  u.screen = lv_obj_create(lv_layer_top());
+                  lv_obj_set_size(u.screen, width_, height_);
+                  lv_obj_set_pos(u.screen, 0, 0);
+                  lv_obj_set_style_radius(u.screen, 0, 0);
+                  lv_obj_set_style_border_width(u.screen, 0, 0);
+                  lv_obj_set_style_pad_all(u.screen, 0, 0);
+                  lv_obj_set_style_bg_color(u.screen, lv_color_hex(0x000000), 0);
+                  lv_obj_set_style_bg_opa(u.screen, LV_OPA_COVER, 0);
+                  lv_obj_set_scrollbar_mode(u.screen, LV_SCROLLBAR_MODE_OFF);
+                  lv_obj_remove_flag(u.screen, LV_OBJ_FLAG_SCROLLABLE);
+
+                  // spectrum (custom drawn LED columns with falling peak dots)
+                  u.spectrum = lv_obj_create(u.screen);
+                  lv_obj_set_size(u.spectrum, width_ * 62 / 100, height_ * 28 / 100);
+                  lv_obj_align(u.spectrum, LV_ALIGN_TOP_MID, 0, height_ * 20 / 100);
+                  lv_obj_set_style_bg_opa(u.spectrum, LV_OPA_TRANSP, 0);
+                  lv_obj_set_style_border_width(u.spectrum, 0, 0);
+                  lv_obj_set_style_pad_all(u.spectrum, 0, 0);
+                  lv_obj_remove_flag(u.spectrum, LV_OBJ_FLAG_SCROLLABLE);
+                  lv_obj_remove_flag(u.spectrum, LV_OBJ_FLAG_CLICKABLE);
+                  lv_obj_add_event_cb(u.spectrum, SpectrumDraw, LV_EVENT_DRAW_MAIN, nullptr);
+
+                  // text block (flex column): title / artist / progress / time
+                  lv_obj_t* box = lv_obj_create(u.screen);
+                  lv_obj_set_width(box, width_ * 70 / 100);
+                  lv_obj_set_height(box, LV_SIZE_CONTENT);
+                  lv_obj_align(box, LV_ALIGN_TOP_MID, 0, height_ * 56 / 100);
+                  lv_obj_set_style_bg_opa(box, LV_OPA_TRANSP, 0);
+                  lv_obj_set_style_border_width(box, 0, 0);
+                  lv_obj_set_style_pad_all(box, 0, 0);
+                  lv_obj_set_style_pad_row(box, 4, 0);
+                  lv_obj_set_flex_flow(box, LV_FLEX_FLOW_COLUMN);
+                  lv_obj_set_flex_align(box, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+                  lv_obj_remove_flag(box, LV_OBJ_FLAG_SCROLLABLE);
+
+                  u.title = MakeLabel(box, &mf_title::music_font_title, 0xFFD54F);    // yellow
+                  u.artist = MakeLabel(box, &mf_artist::music_font_artist, 0xFF80AB); // pink
+
+                  u.track_w = width_ * 50 / 100;
+                  u.track = lv_obj_create(box);
+                  lv_obj_set_size(u.track, u.track_w, 4);
+                  lv_obj_set_style_radius(u.track, 2, 0);
+                  lv_obj_set_style_border_width(u.track, 0, 0);
+                  lv_obj_set_style_pad_all(u.track, 0, 0);
+                  lv_obj_set_style_bg_color(u.track, lv_color_hex(0x37474F), 0);
+                  lv_obj_set_style_bg_opa(u.track, LV_OPA_COVER, 0);
+                  lv_obj_remove_flag(u.track, LV_OBJ_FLAG_SCROLLABLE);
+                  u.fill = lv_obj_create(u.track);
+                  lv_obj_set_size(u.fill, 0, 4);
+                  lv_obj_set_pos(u.fill, 0, 0);
+                  lv_obj_set_style_radius(u.fill, 2, 0);
+                  lv_obj_set_style_border_width(u.fill, 0, 0);
+                  lv_obj_set_style_pad_all(u.fill, 0, 0);
+                  lv_obj_set_style_bg_color(u.fill, lv_color_hex(0x00E5FF), 0);
+                  lv_obj_set_style_bg_opa(u.fill, LV_OPA_COVER, 0);
+                  lv_obj_remove_flag(u.fill, LV_OBJ_FLAG_SCROLLABLE);
+
+                  u.time_lbl = MakeLabel(box, &mf_time::music_font_time, 0x69F0AE);   // green
+              }
+
+              lv_label_set_text(u.title, title != nullptr ? title : "");
+              lv_label_set_text(u.artist, artist != nullptr ? artist : "");
+              u.duration = duration_sec > 0 ? duration_sec : 0;
+              u.last_sec = -1;
+              u.start_tick = lv_tick_get();
+              lv_obj_set_width(u.fill, 0);
+              if (u.duration > 0) {
+                  lv_obj_remove_flag(u.track, LV_OBJ_FLAG_HIDDEN);
+              } else {
+                  lv_obj_add_flag(u.track, LV_OBJ_FLAG_HIDDEN);
+              }
+              for (int i = 0; i < music_spectrum::kBands; ++i) {
+                  u.lit[i] = 0;
+                  u.peak[i] = 0.0f;
+                  u.hold[i] = 0;
+              }
+              lv_obj_remove_flag(u.screen, LV_OBJ_FLAG_HIDDEN);
+              lv_obj_move_foreground(u.screen);
+
+              music_spectrum::Reset();
+              music_spectrum::shared().active.store(true, std::memory_order_relaxed);
+
+              if (u.timer == nullptr) {
+                  u.timer = lv_timer_create(MusicTick, 40, nullptr);
+              } else {
+                  lv_timer_resume(u.timer);
+              }
+          }
+
+          void LvglDisplay::HideMusicScreen() {
+              music_spectrum::shared().active.store(false, std::memory_order_relaxed);
+              if (g_mu.screen == nullptr) {
+                  return;
+              }
+              DisplayLockGuard lock(this);
+              lv_obj_add_flag(g_mu.screen, LV_OBJ_FLAG_HIDDEN);
+              if (g_mu.timer != nullptr) {
+                  lv_timer_pause(g_mu.timer);
+              }
+          }
+          """
+          lc.write_text(s, encoding="utf-8")
+
+          # ---- board config: LVGL (default) message style, needed to draw the music screen ----
+          import json
+          cfg = main / "boards" / "espressif" / "esp-vocat" / "config.json"
+          cj = json.loads(cfg.read_text())
+          cj["builds"][0]["sdkconfig_append"] = ["CONFIG_USE_DEFAULT_MESSAGE_STYLE=y"]
+          cfg.write_text(json.dumps(cj, indent=4))
+          print("patched OK")
+          PYEOF
+
+      - name: Build
+        shell: bash
+        working-directory: src
+        run: |
+          . $IDF_PATH/export.sh
+          python scripts/build.py espressif/esp-vocat
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: echoear-music-screen-firmware
+          path: src/build/merged-binary.bin
